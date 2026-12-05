@@ -1,0 +1,94 @@
+name: build-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  ipa:
+    name: Build unsigned iOS IPA
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select the newest stable Xcode
+        run: |
+          X=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -1 || true)
+          if [ -n "$X" ]; then sudo xcode-select -s "$X/Contents/Developer"; fi
+          xcodebuild -version
+          swift --version
+
+      - name: Unit tests (content guard, connection parsing, API models)
+        run: swift test 2>&1 | tail -40; test ${PIPESTATUS[0]} -eq 0
+
+      - name: Generate AppIcon
+        run: |
+          python3 -m venv "$RUNNER_TEMP/icon-venv"
+          "$RUNNER_TEMP/icon-venv/bin/pip" install --quiet pillow
+          "$RUNNER_TEMP/icon-venv/bin/python" scripts/generate_icon.py
+
+      - name: Install XcodeGen
+        run: brew install xcodegen || brew upgrade xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Archive iOS (unsigned)
+        run: |
+          xcodebuild archive -project MossStudio.xcodeproj -scheme MossStudio \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/MossStudio.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            > archive-ios.log 2>&1 || { echo "::group::errors"; grep -E "error:" archive-ios.log | sort -u | head -150; echo "::endgroup::"; tail -60 archive-ios.log; exit 1; }
+          grep -E "error:|warning:" archive-ios.log | grep -v "deprecated" | sort -u | head -60 || true
+          tail -5 archive-ios.log
+
+      - name: Verify bundle
+        run: |
+          set -e
+          APP=$(find "$RUNNER_TEMP/MossStudio.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -1)
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          plutil -lint "$APP/Info.plist"
+          plutil -p "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" | grep -qx com.bobbymedia.mossstudio
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Info.plist" | grep -qx 1.0.0
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Info.plist" | grep -qx 1
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$APP/Info.plist" | grep -qx "Moss Studio"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" | grep -qx 16.0
+          lipo -archs "$APP/MossStudio" | tee archs.txt
+          grep -q arm64 archs.txt
+          file "$APP/MossStudio"
+          ls -la "$APP"
+
+      - name: Package IPA
+        run: |
+          set -e
+          mkdir -p ipa/Payload
+          cp -R "$APP" ipa/Payload/
+          cd ipa
+          zip -qry ../MossStudio.ipa Payload
+          cd ..
+          ls -lh MossStudio.ipa
+          shasum -a 256 MossStudio.ipa
+          unzip -l MossStudio.ipa | head -30
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MossStudio-ipa
+          path: MossStudio.ipa
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-build-logs
+          path: "*.log"
+          if-no-files-found: ignore
